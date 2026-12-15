@@ -1,8 +1,8 @@
-# ECS Fargate Three-Tier Deployment with Terraform and CI/CD
+# AWS ECS Fargate — FastAPI with Terraform and GitHub Actions
 
-A containerized **FastAPI** service deployed on **AWS ECS Fargate** behind an **Application Load Balancer**, with all infrastructure defined in **Terraform** and every application change shipped automatically by a **GitHub Actions** pipeline.
+A containerized **FastAPI** application deployed on **Amazon ECS Fargate** behind a public **Application Load Balancer (ALB)**. **Terraform** defines the AWS infrastructure, and **GitHub Actions** builds Docker images, pushes them to **Amazon ECR**, and initiates ECS deployments when application files change.
 
-The design follows a three-tier network layout: a public tier for the load balancer, a private application tier for the containers, and a locked-down data tier prepared for a PostgreSQL database.
+The implemented architecture has a **public load-balancing layer** and a **private application layer** across two Availability Zones. It includes CPU-based service auto scaling, ALB health checks, and centralized CloudWatch logging. A PostgreSQL database is **not deployed**; an RDS security group exists only for possible future integration.
 
 ---
 
@@ -18,23 +18,18 @@ flowchart TB
             NAT[NAT Gateway]
         end
         subgraph Private["Private subnets · us-east-1a / 1b"]
-            T1[Fargate task<br/>FastAPI :8080]
-            T2[Fargate task<br/>FastAPI :8080]
+            ECS[ECS Fargate service<br/>FastAPI :8080<br/>1–3 tasks]
         end
-        DB[(Data tier<br/>RDS security group<br/>PostgreSQL :5432 · planned)]
     end
 
     IGW[Internet Gateway] --- Public
-    ALB -->|/health checks| T1
-    ALB --> T2
-    T1 -. outbound .-> NAT
-    T2 -. outbound .-> NAT
+    ALB -->|HTTP :8080| ECS
+    ECS -. outbound via NAT .-> NAT
     NAT --> IGW
-    T1 -. 5432 .-> DB
 
-    ECR[(Amazon ECR)] -->|image pull| T1
-    T1 --> CW[CloudWatch Logs]
-    AS[Auto Scaling<br/>1–3 tasks · CPU 60%] -.-> T1
+    ECR[(Amazon ECR)] -. image pulls .-> ECS
+    ECS --> CW[CloudWatch Logs]
+    AS[CPU target tracking<br/>60%] -. scales .-> ECS
 ```
 
 **How traffic flows**
@@ -49,24 +44,29 @@ flowchart TB
 
 ## Security Design
 
-Each tier only accepts traffic from the tier in front of it:
+Network isolation, security-group rules, and IAM roles restrict access to the application components. The RDS security group is defined for **future use only**; no database instance is deployed.
 
-| Security group | Allows inbound | From |
+| Security group | Inbound rule | Allowed source |
 |---|---|---|
-| ALB | TCP 80 | The internet (`0.0.0.0/0`) |
-| ECS tasks | TCP 8080 | The ALB security group only |
-| RDS (data tier) | TCP 5432 | The ECS tasks security group only |
+| ALB | TCP 80 | Internet (`0.0.0.0/0`) |
+| ECS tasks | TCP 8080 | ALB security group only |
+| RDS (unused; future integration) | TCP 5432 | ECS tasks security group only |
 
-- Application containers run in **private subnets** with no public IP addresses.
-- The ALB is the **only public entry point**.
-- The ECS task execution role uses the AWS-managed `AmazonECSTaskExecutionRolePolicy`, which only covers pulling images and writing logs.
-- ECR **scans images for vulnerabilities** on every push.
+- **Private workloads:** Fargate tasks run in private subnets with `assign_public_ip = false`.
+- **Public entry point:** The internet-facing ALB accepts HTTP on port 80; HTTPS is a future enhancement.
+- **Controlled application access:** The ECS security group allows inbound port 8080 only from the ALB security group.
+- **Outbound connectivity:** A NAT Gateway in a public subnet provides outbound internet access for tasks in private subnets. The ALB and ECS security groups currently allow all outbound traffic.
+- **IAM task execution:** The task execution role attaches `AmazonECSTaskExecutionRolePolicy` for ECR image pulls and CloudWatch Logs access.
+- **Container scanning:** Amazon ECR is configured with `scan_on_push = true`.
+- **CI/CD credentials:** The workflow references GitHub Actions secrets for AWS access keys. Switching to short-lived credentials via GitHub OIDC is planned.
+
+**Planned security upgrades:** HTTPS with AWS Certificate Manager, GitHub OIDC authentication, and appropriate secret management if a database is introduced.
 
 ---
 
 ## Auto Scaling
 
-The ECS service scales automatically using **target tracking** on average CPU:
+The ECS service is configured to scale automatically using **target tracking** on average CPU:
 
 | Setting | Value |
 |---|---|
@@ -76,7 +76,22 @@ The ECS service scales automatically using **target tracking** on average CPU:
 | Scale-out cooldown | 60 seconds |
 | Scale-in cooldown | 120 seconds |
 
-When average CPU goes above 60%, AWS adds tasks (up to 3). When load drops, it removes them (down to 1). Terraform is set to ignore `desired_count` so it doesn't undo scaling decisions on the next `terraform apply`.
+AWS uses the 60% CPU target to adjust the task count within the configured range (1–3 tasks). Terraform is set to ignore `desired_count` so it doesn't undo scaling decisions on the next `terraform apply`.
+
+---
+
+## Deployment Reliability
+
+The ECS service is configured with a **deployment circuit breaker** and **automatic rollback**. ECS can detect a failed rolling deployment and roll back to the last successfully completed deployment when one is available.
+
+```hcl
+deployment_circuit_breaker {
+  enable   = true
+  rollback = true
+}
+```
+
+This complements ALB health checks and the pipeline's service-stability wait and `/health` smoke test. **Rollback has not been verified in a live failure test.** Committing Terraform changes does not apply them to AWS.
 
 ---
 
@@ -94,7 +109,7 @@ flowchart LR
     G -->|fails after 20 tries| I[❌ Pipeline fails]
 ```
 
-The workflow (`.github/workflows/deploy.yml`) only runs when files under `app/` or the workflow itself change, so documentation and infrastructure edits don't trigger a deployment. Images are tagged with the **commit SHA** so every deployment can be traced back to the exact code that produced it.
+The workflow (`.github/workflows/deploy.yml`) triggers on pushes to `main` that change files under `app/` or the workflow itself. README and Terraform-only commits do not trigger this workflow. Images are tagged with the **commit SHA** so every deployment can be traced back to the exact code that produced it.
 
 ---
 
@@ -128,7 +143,7 @@ The workflow (`.github/workflows/deploy.yml`) only runs when files under `app/` 
 ## Project Structure
 
 ```
-ecs-three-tier-fastapi/
+aws-ecs-fargate-fastapi/
 ├── app/
 │   ├── main.py                 # FastAPI application
 │   ├── requirements.txt
@@ -140,10 +155,10 @@ ecs-three-tier-fastapi/
 │   ├── vpc.tf                  # VPC, Internet Gateway, public and private subnets
 │   ├── routes.tf               # Public route table
 │   ├── nat.tf                  # NAT Gateway and private route table
-│   ├── security_groups.tf      # ALB, ECS tasks, and RDS security groups
+│   ├── security_groups.tf      # ALB, ECS tasks, and unused RDS security group
 │   ├── ecr.tf                  # Container registry
 │   ├── ecs.tf                  # ECS cluster
-│   ├── ecs_fargate.tf          # ALB, target group, task definition, service, IAM, logs
+│   ├── ecs_fargate.tf          # ALB, target group, task definition, service, IAM, logs, rollback
 │   ├── autoscaling.tf          # Service auto scaling policy
 │   └── outputs.tf
 └── .github/workflows/
@@ -159,7 +174,7 @@ ecs-three-tier-fastapi/
 - An AWS account and the AWS CLI configured
 - Terraform 1.5 or newer
 - Docker
-- An S3 bucket and DynamoDB table for Terraform state (names are set in `backend.tf`)
+- An S3 bucket and DynamoDB table for Terraform state (the current backend names are configured in `backend.tf`; adapt them for your own account)
 
 ### 1. Provision the infrastructure
 
@@ -174,13 +189,14 @@ Terraform outputs the ALB DNS name, ECR repository URL, cluster name, and servic
 
 ### 2. Push the first image
 
-The service needs an image in ECR before tasks can start:
+The service needs an image in ECR before tasks can start. From the repository root, replace `<ecr_repository_url>` with the actual ECR repository URI:
 
 ```bash
 aws ecr get-login-password --region us-east-1 | \
   docker login --username AWS --password-stdin <ecr_repository_url>
 
-docker build -t <ecr_repository_url>:latest ./app
+docker build -t fastapi-ecs ./app
+docker tag fastapi-ecs:latest <ecr_repository_url>:latest
 docker push <ecr_repository_url>:latest
 ```
 
@@ -208,7 +224,7 @@ curl http://<alb_dns_name>/health
 
 ### 5. Clean up
 
-The NAT Gateway and load balancer are billed by the hour, so destroy the stack when you're done:
+The NAT Gateway and load balancer are billed by the hour, so destroy the stack when you're done. Run this from `infra/envs/dev` and review the resources before confirming:
 
 ```bash
 terraform destroy
@@ -220,21 +236,22 @@ terraform destroy
 
 - Designing a VPC with **public and private subnets across two Availability Zones** for high availability
 - Keeping workloads private while still allowing outbound access through a **NAT Gateway**
-- Chaining **security groups** so each tier only trusts the tier in front of it
+- Restricting **inbound traffic** to the ALB and ECS application ports with security groups
 - Managing **Terraform state remotely** with S3 and DynamoDB locking so it's safe to run from more than one place
 - Building a **deployment pipeline** that verifies the release with a smoke test instead of assuming success
 - Configuring **auto scaling** and preventing Terraform from fighting scaling decisions
+- Configuring **ECS deployment failure detection and automatic rollback** (not yet failure-tested)
 
 ---
 
 ## Roadmap
 
-- [ ] Add an Amazon RDS PostgreSQL instance in the data tier
+- [ ] Optionally add an Amazon RDS PostgreSQL database to extend the application
 - [ ] Switch the pipeline from access keys to **GitHub OIDC** for short-lived AWS credentials
 - [ ] Add HTTPS with an ACM certificate and redirect HTTP to HTTPS
 - [ ] Add CloudWatch alarms and a dashboard for latency, errors, and task count
 - [ ] Split Terraform into reusable modules and add a `prod` environment
-- [ ] Add blue/green deployments with AWS CodeDeploy
+- [ ] Evaluate blue/green ECS deployments as a future enhancement
 
 ---
 
