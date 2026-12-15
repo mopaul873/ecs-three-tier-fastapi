@@ -162,6 +162,11 @@ resource "aws_ecs_service" "app" {
     ignore_changes = [desired_count]
   }
 
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
   depends_on = [aws_lb_listener.http]
 }
 
